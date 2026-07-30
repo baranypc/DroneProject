@@ -1,0 +1,1215 @@
+#include <QByteArray>
+#include <QCoreApplication>
+#include <QDebug>
+#include <QElapsedTimer>
+#include <QHostAddress>
+#include <QString>
+#include <QTcpSocket>
+#include <QTimer>
+
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+
+extern "C" {
+#include <ardupilotmega/mavlink.h>
+}
+
+namespace
+{
+constexpr std::uint8_t GcsSystemId = 255;
+
+constexpr std::uint8_t GcsComponentId =
+    MAV_COMP_ID_MISSIONPLANNER;
+
+constexpr std::uint32_t CopterGuidedMode = 4;
+
+constexpr float TargetTakeoffAltitudeMetres = 10.0F;
+constexpr float TakeoffToleranceMetres = 0.5F;
+
+/*
+ * Drone'un baktığı yönde ileri hızı.
+ */
+constexpr float CruiseForwardSpeedMps = 3.0F;
+
+/*
+ * İleri hareket süresi.
+ */
+constexpr int CruiseDurationMilliseconds = 5000;
+
+/*
+ * İleri hareketten sonra havada bekleme süresi.
+ */
+constexpr int HoverDurationMilliseconds = 3000;
+
+/*
+ * Velocity setpoint gönderme aralığı.
+ *
+ * 200 ms = saniyede 5 mesaj = 5 Hz
+ */
+constexpr int VelocitySetpointIntervalMilliseconds = 200;
+
+/*
+ * Sadece vx, vy ve vz alanlarını kullanıyoruz.
+ *
+ * Ignore:
+ * x, y, z
+ * acceleration x, y, z
+ * yaw
+ * yaw rate
+ *
+ * Aktif:
+ * vx, vy, vz
+ */
+constexpr std::uint16_t VelocityOnlyTypeMask = 3527;
+
+enum class FlightStep
+{
+    Connecting,
+    SettingGuided,
+    Arming,
+    TakingOff,
+    Cruising,
+    Hovering,
+    Landing,
+    Completed
+};
+
+const char *flightStepName(const FlightStep step)
+{
+    switch (step) {
+    case FlightStep::Connecting:
+        return "CONNECTING";
+
+    case FlightStep::SettingGuided:
+        return "SETTING_GUIDED";
+
+    case FlightStep::Arming:
+        return "ARMING";
+
+    case FlightStep::TakingOff:
+        return "TAKING_OFF";
+
+    case FlightStep::Cruising:
+        return "CRUISING";
+
+    case FlightStep::Hovering:
+        return "HOVERING";
+
+    case FlightStep::Landing:
+        return "LANDING";
+
+    case FlightStep::Completed:
+        return "COMPLETED";
+    }
+
+    return "UNKNOWN";
+}
+
+const char *copterModeName(const std::uint32_t customMode)
+{
+    switch (customMode) {
+    case 0:
+        return "STABILIZE";
+
+    case 1:
+        return "ACRO";
+
+    case 2:
+        return "ALT_HOLD";
+
+    case 3:
+        return "AUTO";
+
+    case 4:
+        return "GUIDED";
+
+    case 5:
+        return "LOITER";
+
+    case 6:
+        return "RTL";
+
+    case 9:
+        return "LAND";
+
+    default:
+        return "UNKNOWN";
+    }
+}
+
+const char *commandName(const std::uint16_t command)
+{
+    switch (command) {
+    case MAV_CMD_DO_SET_MODE:
+        return "SET_MODE";
+
+    case MAV_CMD_COMPONENT_ARM_DISARM:
+        return "ARM_DISARM";
+
+    case MAV_CMD_NAV_TAKEOFF:
+        return "TAKEOFF";
+
+    case MAV_CMD_NAV_LAND:
+        return "LAND";
+
+    case MAV_CMD_NAV_RETURN_TO_LAUNCH:
+        return "RTL";
+
+    default:
+        return "OTHER";
+    }
+}
+
+const char *commandResultName(const std::uint8_t result)
+{
+    switch (result) {
+    case MAV_RESULT_ACCEPTED:
+        return "ACCEPTED";
+
+    case MAV_RESULT_TEMPORARILY_REJECTED:
+        return "TEMPORARILY_REJECTED";
+
+    case MAV_RESULT_DENIED:
+        return "DENIED";
+
+    case MAV_RESULT_UNSUPPORTED:
+        return "UNSUPPORTED";
+
+    case MAV_RESULT_FAILED:
+        return "FAILED";
+
+    case MAV_RESULT_IN_PROGRESS:
+        return "IN_PROGRESS";
+
+    default:
+        return "UNKNOWN";
+    }
+}
+}
+
+int main(int argc, char *argv[])
+{
+    QCoreApplication application(argc, argv);
+
+    QTcpSocket socket;
+
+    /*
+     * MAVLink parser nesneleri readyRead çağrıları
+     * arasında korunmalıdır.
+     */
+    mavlink_message_t receivedMessage {};
+    mavlink_status_t parserStatus {};
+
+    /*
+     * Programın başlangıcından itibaren geçen süreyi
+     * MAVLink time_boot_ms alanında kullanacağız.
+     */
+    QElapsedTimer applicationClock;
+    applicationClock.start();
+
+    /*
+     * Drone bilgileri HEARTBEAT üzerinden öğrenilecek.
+     */
+    std::uint8_t targetSystemId = 0;
+    std::uint8_t targetComponentId = 0;
+
+    std::uint32_t currentCustomMode = 0;
+
+    bool currentArmed = false;
+    bool havePosition = false;
+
+    double currentRelativeAltitudeMetres = 0.0;
+
+    FlightStep flightStep = FlightStep::Connecting;
+
+    /*
+     * Aynı komutun sürekli gönderilmesini önler.
+     */
+    bool guidedCommandSent = false;
+    bool armCommandSent = false;
+    bool takeoffCommandSent = false;
+    bool landCommandSent = false;
+    bool cruiseStarted = false;
+
+    /*
+     * Konsolun telemetri mesajlarıyla aşırı dolmasını önler.
+     */
+    double lastPrintedAltitudeMetres = -1000.0;
+    float lastPrintedLocalX = -1000.0F;
+
+    /*
+     * Gönderilecek body-frame hızları.
+     *
+     * X: ileri
+     * Y: sağ
+     * Z: aşağı
+     */
+    float commandedVx = 0.0F;
+    float commandedVy = 0.0F;
+    float commandedVz = 0.0F;
+
+    QTimer gcsHeartbeatTimer;
+    gcsHeartbeatTimer.setInterval(1000);
+
+    QTimer velocitySetpointTimer;
+    velocitySetpointTimer.setInterval(
+        VelocitySetpointIntervalMilliseconds
+        );
+
+    QTimer cruiseDurationTimer;
+    cruiseDurationTimer.setSingleShot(true);
+    cruiseDurationTimer.setInterval(
+        CruiseDurationMilliseconds
+        );
+
+    QTimer hoverDurationTimer;
+    hoverDurationTimer.setSingleShot(true);
+    hoverDurationTimer.setInterval(
+        HoverDurationMilliseconds
+        );
+
+    /*
+     * Hazırlanmış bir MAVLink paketini TCP üzerinden gönderir.
+     */
+    const auto sendMavlinkMessage =
+        [&socket](const mavlink_message_t &message) -> bool {
+
+        if (socket.state() !=
+            QAbstractSocket::ConnectedState) {
+
+            qWarning()
+            << "Mesaj gonderilemedi:"
+            << "TCP baglantisi yok.";
+
+            return false;
+        }
+
+        std::uint8_t sendBuffer[MAVLINK_MAX_PACKET_LEN] {};
+
+        const std::uint16_t messageLength =
+            mavlink_msg_to_send_buffer(
+                sendBuffer,
+                &message
+                );
+
+        const qint64 writtenByteCount =
+            socket.write(
+                reinterpret_cast<const char *>(sendBuffer),
+                static_cast<qint64>(messageLength)
+                );
+
+        socket.flush();
+
+        if (writtenByteCount !=
+            static_cast<qint64>(messageLength)) {
+
+            qWarning()
+            << "MAVLink mesaji tam gonderilemedi:"
+            << writtenByteCount
+            << "/"
+            << messageLength
+            << socket.errorString();
+
+            return false;
+        }
+
+        return true;
+    };
+
+    /*
+     * Genel COMMAND_LONG oluşturup gönderir.
+     */
+    const auto sendCommandLong =
+        [&sendMavlinkMessage,
+         &targetSystemId,
+         &targetComponentId](
+            const std::uint16_t command,
+            const float param1 = 0.0F,
+            const float param2 = 0.0F,
+            const float param3 = 0.0F,
+            const float param4 = 0.0F,
+            const float param5 = 0.0F,
+            const float param6 = 0.0F,
+            const float param7 = 0.0F
+            ) -> bool {
+
+        if (targetSystemId == 0 ||
+            targetComponentId == 0) {
+
+            qWarning()
+            << "Komut gonderilemedi:"
+            << "drone kimligi bilinmiyor.";
+
+            return false;
+        }
+
+        mavlink_message_t commandMessage {};
+
+        mavlink_msg_command_long_pack(
+            GcsSystemId,
+            GcsComponentId,
+            &commandMessage,
+
+            targetSystemId,
+            targetComponentId,
+
+            command,
+
+            0, // confirmation
+
+            param1,
+            param2,
+            param3,
+            param4,
+            param5,
+            param6,
+            param7
+            );
+
+        const bool success =
+            sendMavlinkMessage(commandMessage);
+
+        if (success) {
+            qInfo() << "";
+            qInfo()
+                << "KOMUT GONDERILDI:"
+                << command
+                << commandName(command);
+        }
+
+        return success;
+    };
+
+    /*
+     * Bizim uygulamanın GCS olduğunu bildiren HEARTBEAT.
+     */
+    const auto sendGcsHeartbeat =
+        [&sendMavlinkMessage]() {
+
+            mavlink_message_t heartbeatMessage {};
+
+            mavlink_msg_heartbeat_pack(
+                GcsSystemId,
+                GcsComponentId,
+                &heartbeatMessage,
+
+                MAV_TYPE_GCS,
+                MAV_AUTOPILOT_INVALID,
+
+                0,
+                0,
+
+                MAV_STATE_ACTIVE
+                );
+
+            sendMavlinkMessage(heartbeatMessage);
+        };
+
+    /*
+     * GUIDED moda geçiş.
+     */
+    const auto sendGuidedModeCommand =
+        [&sendCommandLong]() -> bool {
+
+        return sendCommandLong(
+            MAV_CMD_DO_SET_MODE,
+
+            static_cast<float>(
+                MAV_MODE_FLAG_CUSTOM_MODE_ENABLED
+                ),
+
+            static_cast<float>(
+                CopterGuidedMode
+                )
+            );
+    };
+
+    /*
+     * Normal ARM.
+     */
+    const auto sendArmCommand =
+        [&sendCommandLong]() -> bool {
+
+        return sendCommandLong(
+            MAV_CMD_COMPONENT_ARM_DISARM,
+
+            1.0F, // ARM
+            0.0F  // Force arm yok
+            );
+    };
+
+    /*
+     * 10 metre TAKEOFF.
+     */
+    const auto sendTakeoffCommand =
+        [&sendCommandLong]() -> bool {
+
+        return sendCommandLong(
+            MAV_CMD_NAV_TAKEOFF,
+
+            0.0F,
+            0.0F,
+            0.0F,
+            0.0F,
+            0.0F,
+            0.0F,
+
+            TargetTakeoffAltitudeMetres
+            );
+    };
+
+    /*
+     * Bulunduğu noktaya LAND.
+     *
+     * Latitude ve longitude sıfır olduğu için
+     * araç mevcut konumuna iner.
+     */
+    const auto sendLandCommand =
+        [&sendCommandLong]() -> bool {
+
+        return sendCommandLong(
+            MAV_CMD_NAV_LAND,
+
+            0.0F,
+            0.0F,
+            0.0F,
+            0.0F,
+            0.0F,
+            0.0F,
+            0.0F
+            );
+    };
+
+    /*
+     * Drone'un baktığı yöne göre hız setpoint'i gönderir.
+     *
+     * MAV_FRAME_BODY_OFFSET_NED:
+     * vx pozitif → ileri
+     * vy pozitif → sağ
+     * vz pozitif → aşağı
+     */
+    const auto sendVelocitySetpoint =
+        [&sendMavlinkMessage,
+         &targetSystemId,
+         &targetComponentId,
+         &applicationClock](
+            const float vx,
+            const float vy,
+            const float vz
+            ) -> bool {
+
+        if (targetSystemId == 0 ||
+            targetComponentId == 0) {
+
+            return false;
+        }
+
+        mavlink_message_t velocityMessage {};
+
+        mavlink_msg_set_position_target_local_ned_pack(
+            GcsSystemId,
+            GcsComponentId,
+            &velocityMessage,
+
+            static_cast<std::uint32_t>(
+                applicationClock.elapsed()
+                ),
+
+            targetSystemId,
+            targetComponentId,
+
+            MAV_FRAME_BODY_OFFSET_NED,
+
+            VelocityOnlyTypeMask,
+
+            /*
+             * Position alanları kullanılmıyor.
+             */
+            0.0F,
+            0.0F,
+            0.0F,
+
+            /*
+             * Velocity alanları.
+             */
+            vx,
+            vy,
+            vz,
+
+            /*
+             * Acceleration alanları kullanılmıyor.
+             */
+            0.0F,
+            0.0F,
+            0.0F,
+
+            /*
+             * Yaw ve yaw-rate kullanılmıyor.
+             */
+            0.0F,
+            0.0F
+            );
+
+        return sendMavlinkMessage(
+            velocityMessage
+            );
+    };
+
+    /*
+     * Cruise işlemini yalnızca bir kere başlatır.
+     */
+    const auto startCruise =
+        [&flightStep,
+         &cruiseStarted,
+         &commandedVx,
+         &commandedVy,
+         &commandedVz,
+         &velocitySetpointTimer,
+         &cruiseDurationTimer,
+         &sendVelocitySetpoint]() {
+
+            if (cruiseStarted) {
+                return;
+            }
+
+            cruiseStarted = true;
+            flightStep = FlightStep::Cruising;
+
+            commandedVx = CruiseForwardSpeedMps;
+            commandedVy = 0.0F;
+            commandedVz = 0.0F;
+
+            qInfo() << "";
+            qInfo() << "*******************************";
+            qInfo() << "CRUISE BASLADI";
+            qInfo()
+                << "Ileri hiz:"
+                << commandedVx
+                << "m/s";
+            qInfo()
+                << "Sure:"
+                << CruiseDurationMilliseconds / 1000
+                << "saniye";
+            qInfo() << "*******************************";
+
+            /*
+         * İlk setpoint'i hemen gönder.
+         */
+            sendVelocitySetpoint(
+                commandedVx,
+                commandedVy,
+                commandedVz
+                );
+
+            /*
+         * Ardından 5 Hz göndermeye devam et.
+         */
+            velocitySetpointTimer.start();
+
+            /*
+         * Beş saniye sonra cruise'u bitir.
+         */
+            cruiseDurationTimer.start();
+        };
+
+    /*
+     * Saniyede bir GCS HEARTBEAT gönder.
+     */
+    QObject::connect(
+        &gcsHeartbeatTimer,
+        &QTimer::timeout,
+        sendGcsHeartbeat
+        );
+
+    /*
+     * Cruise veya hover sırasında velocity mesajlarını
+     * sürekli yeniden gönder.
+     */
+    QObject::connect(
+        &velocitySetpointTimer,
+        &QTimer::timeout,
+        [&commandedVx,
+         &commandedVy,
+         &commandedVz,
+         &sendVelocitySetpoint]() {
+
+            sendVelocitySetpoint(
+                commandedVx,
+                commandedVy,
+                commandedVz
+                );
+        });
+
+    /*
+     * Cruise süresi dolunca vx = 0 yap.
+     */
+    QObject::connect(
+        &cruiseDurationTimer,
+        &QTimer::timeout,
+        [&flightStep,
+         &commandedVx,
+         &commandedVy,
+         &commandedVz,
+         &hoverDurationTimer,
+         &sendVelocitySetpoint]() {
+
+            commandedVx = 0.0F;
+            commandedVy = 0.0F;
+            commandedVz = 0.0F;
+
+            flightStep = FlightStep::Hovering;
+
+            /*
+         * Sıfır hız setpoint'ini hemen gönder.
+         */
+            sendVelocitySetpoint(
+                commandedVx,
+                commandedVy,
+                commandedVz
+                );
+
+            qInfo() << "";
+            qInfo() << "*******************************";
+            qInfo() << "STOP / HOVER";
+            qInfo() << "Hiz setpoint'i: 0 m/s";
+            qInfo()
+                << "Bekleme:"
+                << HoverDurationMilliseconds / 1000
+                << "saniye";
+            qInfo() << "*******************************";
+
+            hoverDurationTimer.start();
+        });
+
+    /*
+     * Hover süresi dolunca LAND komutu gönder.
+     */
+    QObject::connect(
+        &hoverDurationTimer,
+        &QTimer::timeout,
+        [&flightStep,
+         &landCommandSent,
+         &velocitySetpointTimer,
+         &sendVelocitySetpoint,
+         &sendLandCommand]() {
+
+            /*
+         * Son bir kez sıfır hız gönder.
+         */
+            sendVelocitySetpoint(
+                0.0F,
+                0.0F,
+                0.0F
+                );
+
+            velocitySetpointTimer.stop();
+
+            flightStep = FlightStep::Landing;
+
+            qInfo() << "";
+            qInfo() << "*******************************";
+            qInfo() << "LAND KOMUTU GONDERILIYOR";
+            qInfo() << "*******************************";
+
+            landCommandSent =
+                sendLandCommand();
+        });
+
+    QObject::connect(
+        &socket,
+        &QTcpSocket::connected,
+        [&socket,
+         &gcsHeartbeatTimer,
+         &sendGcsHeartbeat]() {
+
+            qInfo() << "============================";
+            qInfo() << "TCP BAGLANTISI KURULDU";
+
+            qInfo()
+                << "Sunucu:"
+                << socket.peerAddress().toString();
+
+            qInfo()
+                << "Port:"
+                << socket.peerPort();
+
+            qInfo() << "============================";
+
+            sendGcsHeartbeat();
+            gcsHeartbeatTimer.start();
+        });
+
+    QObject::connect(
+        &socket,
+        &QTcpSocket::disconnected,
+        [&gcsHeartbeatTimer,
+         &velocitySetpointTimer,
+         &cruiseDurationTimer,
+         &hoverDurationTimer]() {
+
+            gcsHeartbeatTimer.stop();
+            velocitySetpointTimer.stop();
+            cruiseDurationTimer.stop();
+            hoverDurationTimer.stop();
+
+            qWarning()
+                << "TCP baglantisi kesildi.";
+        });
+
+    QObject::connect(
+        &socket,
+        &QAbstractSocket::errorOccurred,
+        [&socket](
+            const QAbstractSocket::SocketError socketError
+            ) {
+
+            qCritical()
+            << "TCP hatasi:"
+            << socketError
+            << socket.errorString();
+        });
+
+    QObject::connect(
+        &socket,
+        &QTcpSocket::readyRead,
+        [&socket,
+         &receivedMessage,
+         &parserStatus,
+         &targetSystemId,
+         &targetComponentId,
+         &currentCustomMode,
+         &currentArmed,
+         &havePosition,
+         &currentRelativeAltitudeMetres,
+         &flightStep,
+         &guidedCommandSent,
+         &armCommandSent,
+         &takeoffCommandSent,
+         &landCommandSent,
+         &lastPrintedAltitudeMetres,
+         &lastPrintedLocalX,
+         &velocitySetpointTimer,
+         &cruiseDurationTimer,
+         &hoverDurationTimer,
+         &sendGuidedModeCommand,
+         &sendArmCommand,
+         &sendTakeoffCommand,
+         &startCruise]() {
+
+            const QByteArray receivedBytes =
+                socket.readAll();
+
+            for (const char rawByte : receivedBytes) {
+                const auto byte =
+                    static_cast<std::uint8_t>(
+                        static_cast<unsigned char>(rawByte)
+                        );
+
+                const std::uint8_t parseResult =
+                    mavlink_parse_char(
+                        MAVLINK_COMM_0,
+                        byte,
+                        &receivedMessage,
+                        &parserStatus
+                        );
+
+                if (parseResult !=
+                    MAVLINK_FRAMING_OK) {
+
+                    continue;
+                }
+
+                /*
+             * HEARTBEAT:
+             * mode ve armed durumunu takip eder.
+             */
+                if (receivedMessage.msgid ==
+                    MAVLINK_MSG_ID_HEARTBEAT) {
+
+                    mavlink_heartbeat_t heartbeat {};
+
+                    mavlink_msg_heartbeat_decode(
+                        &receivedMessage,
+                        &heartbeat
+                        );
+
+                    /*
+                 * GCS heartbeat'lerini drone sanma.
+                 */
+                    if (heartbeat.type == MAV_TYPE_GCS ||
+                        heartbeat.autopilot ==
+                            MAV_AUTOPILOT_INVALID) {
+
+                        continue;
+                    }
+
+                    targetSystemId =
+                        receivedMessage.sysid;
+
+                    targetComponentId =
+                        receivedMessage.compid;
+
+                    currentCustomMode =
+                        heartbeat.custom_mode;
+
+                    currentArmed =
+                        (heartbeat.base_mode &
+                         MAV_MODE_FLAG_SAFETY_ARMED) != 0;
+
+                    qInfo() << "";
+                    qInfo() << "===== DRONE DURUMU =====";
+
+                    qInfo()
+                        << "Mode:"
+                        << currentCustomMode
+                        << copterModeName(
+                               currentCustomMode
+                               );
+
+                    qInfo()
+                        << "Armed:"
+                        << currentArmed;
+
+                    qInfo()
+                        << "Asama:"
+                        << flightStepName(
+                               flightStep
+                               );
+
+                    qInfo() << "========================";
+
+                    /*
+                 * LAND işlemi başladıktan sonra tekrar
+                 * GUIDED moda geçirmeye çalışmıyoruz.
+                 */
+                    if (flightStep ==
+                        FlightStep::Landing) {
+
+                        if (!currentArmed) {
+                            flightStep =
+                                FlightStep::Completed;
+
+                            velocitySetpointTimer.stop();
+                            cruiseDurationTimer.stop();
+                            hoverDurationTimer.stop();
+
+                            qInfo() << "";
+                            qInfo()
+                                << "*******************************";
+
+                            qInfo()
+                                << "UCUS SENARYOSU TAMAMLANDI";
+
+                            qInfo()
+                                << "Drone yere indi.";
+
+                            qInfo()
+                                << "Armed: false";
+
+                            qInfo()
+                                << "*******************************";
+                        }
+
+                        continue;
+                    }
+
+                    if (flightStep ==
+                        FlightStep::Completed) {
+
+                        continue;
+                    }
+
+                    /*
+                 * 1. GUIDED moda geç.
+                 */
+                    if (currentCustomMode !=
+                        CopterGuidedMode) {
+
+                        flightStep =
+                            FlightStep::SettingGuided;
+
+                        if (!guidedCommandSent) {
+                            guidedCommandSent =
+                                sendGuidedModeCommand();
+                        }
+
+                        continue;
+                    }
+
+                    /*
+                 * GUIDED doğrulandı.
+                 */
+                    if (flightStep ==
+                            FlightStep::Connecting ||
+                        flightStep ==
+                            FlightStep::SettingGuided) {
+
+                        flightStep =
+                            FlightStep::Arming;
+                    }
+
+                    /*
+                 * 2. ARM.
+                 */
+                    if (!currentArmed) {
+                        if (!armCommandSent) {
+                            armCommandSent =
+                                sendArmCommand();
+                        }
+
+                        continue;
+                    }
+
+                    /*
+                 * Armed doğrulandı.
+                 */
+                    if (flightStep ==
+                            FlightStep::Arming ||
+                        flightStep ==
+                            FlightStep::Connecting ||
+                        flightStep ==
+                            FlightStep::SettingGuided) {
+
+                        flightStep =
+                            FlightStep::TakingOff;
+
+                        qInfo()
+                            << "GUIDED ve ARM dogrulandi.";
+                    }
+                }
+
+                /*
+             * COMMAND_ACK cevapları.
+             */
+                else if (receivedMessage.msgid ==
+                         MAVLINK_MSG_ID_COMMAND_ACK) {
+
+                    mavlink_command_ack_t commandAck {};
+
+                    mavlink_msg_command_ack_decode(
+                        &receivedMessage,
+                        &commandAck
+                        );
+
+                    qInfo() << "";
+                    qInfo() << "===== COMMAND ACK =====";
+
+                    qInfo()
+                        << "Command:"
+                        << commandAck.command
+                        << commandName(
+                               commandAck.command
+                               );
+
+                    qInfo()
+                        << "Result:"
+                        << commandAck.result
+                        << commandResultName(
+                               commandAck.result
+                               );
+
+                    qInfo() << "=======================";
+
+                    if (commandAck.result !=
+                            MAV_RESULT_ACCEPTED &&
+                        commandAck.result !=
+                            MAV_RESULT_IN_PROGRESS) {
+
+                        qWarning()
+                        << "Komut kabul edilmedi:"
+                        << commandName(
+                               commandAck.command
+                               );
+                    }
+
+                    if (commandAck.command ==
+                            MAV_CMD_NAV_LAND &&
+                        commandAck.result ==
+                            MAV_RESULT_ACCEPTED) {
+
+                        landCommandSent = true;
+
+                        qInfo()
+                            << "LAND KOMUTU KABUL EDILDI";
+                    }
+                }
+
+                /*
+             * GLOBAL_POSITION_INT:
+             * takeoff ve landing irtifasını takip eder.
+             */
+                else if (receivedMessage.msgid ==
+                         MAVLINK_MSG_ID_GLOBAL_POSITION_INT) {
+
+                    mavlink_global_position_int_t position {};
+
+                    mavlink_msg_global_position_int_decode(
+                        &receivedMessage,
+                        &position
+                        );
+
+                    havePosition = true;
+
+                    currentRelativeAltitudeMetres =
+                        static_cast<double>(
+                            position.relative_alt
+                            ) /
+                        1000.0;
+
+                    /*
+                 * Armed ve GUIDED doğrulandıktan sonra
+                 * takeoff komutunu gönder.
+                 */
+                    if (flightStep ==
+                            FlightStep::TakingOff &&
+                        currentArmed &&
+                        currentCustomMode ==
+                            CopterGuidedMode) {
+
+                        /*
+                     * Program drone zaten 10 metredeyken
+                     * başlatılırsa tekrar TAKEOFF gönderme.
+                     */
+                        if (currentRelativeAltitudeMetres >=
+                            TargetTakeoffAltitudeMetres -
+                                TakeoffToleranceMetres) {
+
+                            startCruise();
+                        }
+                        else if (!takeoffCommandSent) {
+                            qInfo()
+                            << "TAKEOFF komutu gonderiliyor."
+                            << "Hedef:"
+                            << TargetTakeoffAltitudeMetres
+                            << "m";
+
+                            takeoffCommandSent =
+                                sendTakeoffCommand();
+                        }
+                    }
+
+                    /*
+                 * Kalkış ve iniş sırasında irtifayı
+                 * yaklaşık her 0.5 metrede bir yazdır.
+                 */
+                    if ((flightStep ==
+                             FlightStep::TakingOff ||
+                         flightStep ==
+                             FlightStep::Landing) &&
+                        std::abs(
+                            currentRelativeAltitudeMetres -
+                            lastPrintedAltitudeMetres
+                            ) >= 0.5) {
+
+                        lastPrintedAltitudeMetres =
+                            currentRelativeAltitudeMetres;
+
+                        qInfo()
+                            << "IRTIFA:"
+                            << currentRelativeAltitudeMetres
+                            << "m";
+                    }
+
+                    /*
+                 * Hedef takeoff irtifasına ulaşıldı.
+                 */
+                    if (flightStep ==
+                            FlightStep::TakingOff &&
+                        currentRelativeAltitudeMetres >=
+                            TargetTakeoffAltitudeMetres -
+                                TakeoffToleranceMetres) {
+
+                        qInfo()
+                        << "TAKEOFF TAMAMLANDI."
+                        << "Mevcut irtifa:"
+                        << currentRelativeAltitudeMetres
+                        << "m";
+
+                        startCruise();
+                    }
+                }
+
+                /*
+             * LOCAL_POSITION_NED:
+             * Drone'un yatayda gerçekten hareket ettiğini gösterir.
+             */
+                else if (receivedMessage.msgid ==
+                         MAVLINK_MSG_ID_LOCAL_POSITION_NED) {
+
+                    mavlink_local_position_ned_t localPosition {};
+
+                    mavlink_msg_local_position_ned_decode(
+                        &receivedMessage,
+                        &localPosition
+                        );
+
+                    if (flightStep ==
+                            FlightStep::Cruising &&
+                        std::abs(
+                            localPosition.x -
+                            lastPrintedLocalX
+                            ) >= 1.0F) {
+
+                        lastPrintedLocalX =
+                            localPosition.x;
+
+                        qInfo()
+                            << "LOCAL POSITION"
+                            << "x:" << localPosition.x
+                            << "m"
+                            << "y:" << localPosition.y
+                            << "m"
+                            << "z:" << localPosition.z
+                            << "m";
+                    }
+                }
+
+                /*
+             * ArduPilot açıklama ve hata mesajları.
+             */
+                else if (receivedMessage.msgid ==
+                         MAVLINK_MSG_ID_STATUSTEXT) {
+
+                    mavlink_statustext_t statusText {};
+
+                    mavlink_msg_statustext_decode(
+                        &receivedMessage,
+                        &statusText
+                        );
+
+                    const std::size_t textLength =
+                        strnlen(
+                            statusText.text,
+                            MAVLINK_MSG_STATUSTEXT_FIELD_TEXT_LEN
+                            );
+
+                    const QString text =
+                        QString::fromUtf8(
+                            statusText.text,
+                            static_cast<int>(textLength)
+                            );
+
+                    qInfo()
+                        << "AUTOPILOT:"
+                        << text;
+                }
+            }
+        });
+
+    qInfo()
+        << "ArduPilot TCP baglantisi baslatiliyor...";
+
+    qInfo()
+        << "Adres: 127.0.0.1";
+
+    qInfo()
+        << "Port: 5770";
+
+    socket.connectToHost(
+        QHostAddress::LocalHost,
+        5770
+        );
+
+    return application.exec();
+}

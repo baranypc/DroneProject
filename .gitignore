@@ -1,2 +1,5 @@
-gcs/FakeDroneGCS/build/
 .DS_Store
+**/.DS_Store
+
+gcs/FakeDroneGCS/build/
+gcs/FakeDroneGCS/.qtcreator/
