@@ -1,0 +1,3 @@
+[submodule "simulator/ardupilot"]
+	path = simulator/ardupilot
+	url = https://github.com/ArduPilot/ardupilot.git
